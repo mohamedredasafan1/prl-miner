@@ -30,9 +30,9 @@ RUN curl -sSfL https://github.com/kryptex/krig-miner/releases/download/v${KRIG}/
 FROM nvidia/cuda:${CUDA}-runtime-ubuntu24.04
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /opt/miners/
-# A missing miner must fail the build, not the paid benchmark
+# A missing miner or library must fail the build, not the paid benchmark (the host's driver supplies libcuda)
 RUN for m in bpm tominer krig-miner; do test -x "/opt/miners/$m" || { echo "missing miner: $m"; exit 1; }; \
-    if ldd "/opt/miners/$m" | grep "not found"; then echo "missing library for $m"; exit 1; fi; done
+    if ldd "/opt/miners/$m" | grep "not found" | grep -vE "libcuda\.so|libnvidia"; then echo "missing library for $m"; exit 1; fi; done
 COPY autominer.py /opt/autominer.py
 ENV POOL_URL="" WALLET="" WORKER=po BENCH_MIN=10 ALLOW_POWER_RAISE=1 MINERS=""
 ENTRYPOINT ["python3", "-u", "/opt/autominer.py"]
