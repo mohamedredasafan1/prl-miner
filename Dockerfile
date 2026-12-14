@@ -1,7 +1,10 @@
 # PEARL-OPS miner image: detect the card -> benchmark every candidate miner on the real pool -> mine with the winner.
 # UNTESTED on a GPU (built and run only in Phase 4 benchmarks). Pinned commits/versions; bump deliberately.
+# Build with 12.9 (tominer also compiles for sm_103a, unknown to 12.8); run on 12.8, whose base image accepts hosts with
+# older drivers
+ARG BUILD_CUDA=12.9.1
 ARG CUDA=12.8.1
-FROM nvidia/cuda:${CUDA}-devel-ubuntu24.04 AS build
+FROM nvidia/cuda:${BUILD_CUDA}-devel-ubuntu24.04 AS build
 # No clang here: tominer prefers clang++ over nvcc when it finds one, and Ubuntu's clang 18 has no sm_120 (RTX 50)
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config \
         libssl-dev && rm -rf /var/lib/apt/lists/*
