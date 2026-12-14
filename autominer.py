@@ -17,8 +17,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 BIN = Path(os.environ.get("MINER_DIR", "/opt/miners"))
@@ -117,18 +119,21 @@ def miner_rate(miner: str, log: list[str]) -> float | None:
 
 def run_for(miner: str, pool: str, wallet: str, worker: str, seconds: float | None) -> float | None:
     """Run one miner; return its last reported TH/s. seconds=None runs until it exits."""
-    p = subprocess.Popen(command(miner, pool, wallet, worker), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    log: list[str] = []
+    p = subprocess.Popen(command(miner, pool, wallet, worker), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+    log: deque[str] = deque(maxlen=200)
+
+    def read() -> None:                      # in a thread: readline() blocks for as long as the miner stays silent
+        for line in p.stdout:
+            log.append(line.rstrip())
+    threading.Thread(target=read, daemon=True).start()
     t0 = time.time(); last = t0; rate = None
     while p.poll() is None and (seconds is None or time.time() - t0 < seconds):
-        line = p.stdout.readline()
-        if line:
-            log = (log + [line.rstrip()])[-200:]
+        time.sleep(1)
         if time.time() - last >= 60:
-            rate = miner_rate(miner, log) or rate
+            rate = miner_rate(miner, list(log)) or rate
             status(phase="bench" if seconds else "mine", miner=miner, worker=worker, th_s_reported=rate, up_s=int(time.time() - t0))
             last = time.time()
-    rate = miner_rate(miner, log) or rate
+    rate = miner_rate(miner, list(log)) or rate
     if p.poll() is None:
         p.terminate()
         try:
