@@ -4,7 +4,7 @@ ARG CUDA=12.8.1
 FROM nvidia/cuda:${CUDA}-devel-ubuntu24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config \
         libssl-dev clang && rm -rf /var/lib/apt/lists/*
-RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.85.0
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.88.0
 ENV PATH=/root/.cargo/bin:$PATH
 # blackwell_pearl_miner (ISC, 0% fee, sm_120 only; --test-fp8 measures the V4 speed ratio)
 ARG BPM_SHA=7c0adf16523bc1a40604704586567d9d8e309a65
