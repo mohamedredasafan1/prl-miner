@@ -1,0 +1,30 @@
+# Builds the miner image and pushes it to GHCR. docker/miner is the root of its own small repository; nothing else of
+# PEARL-OPS goes there. The workflow only compiles: it never starts a miner (GitHub forbids mining on its runners).
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space (the CUDA toolkit image is large)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository_owner }}/prl-miner:${{ github.sha }}
