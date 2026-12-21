@@ -5,7 +5,10 @@
 3. Benchmark each candidate miner for BENCH_MIN minutes on the real pool, each under its own worker name
    (WORKER_<miner>). The controller compares POOL-ACCEPTED hashrate per worker (the brief's rule: shares, not the
    miner's own number) and may write the winner to /run/po/winner. Without it we fall back to the miner's own report.
-4. Mine with the winner and restart it if it dies. Print one `PO_STATUS {json}` line a minute for the controller.
+4. Mine with the winner and restart it if it dies. Print one `PO_STATUS {json}` line a minute for the controller, with
+   the miner's newest log lines, so a miner that runs but earns nothing explains itself.
+5. MAX_RUN_MIN after the first start: stop mining and destroy this rental from the inside (Vast gives every container
+   its own API key), whatever happened to the controller. The start time is kept on disk, so a restart does not reset it.
 
 UNTESTED on a GPU: first real run is the Phase 4 benchmark. Pure functions are unit-tested in tests/test_autominer.py.
 """
@@ -25,6 +28,9 @@ from pathlib import Path
 
 BIN = Path(os.environ.get("MINER_DIR", "/opt/miners"))
 WINNER_FILE = Path("/run/po/winner")
+START_FILE = Path(os.environ.get("PO_START_FILE", "/var/tmp/po_started"))
+VAST_API = "https://console.vast.ai/api/v0/instances/{}/"
+KRYPTEX_TLS_PORT = 8048
 
 # 0%-fee miners first; krig last (it has a dev-fee pool).
 CANDIDATES = {
@@ -47,6 +53,12 @@ def arch(compute_cap: str) -> str:
     return a if a in CANDIDATES else ("sm_120" if a == "sm_121" else "other")
 
 
+def pool_for(miner: str, pool: str) -> str:
+    """krig-miner exits (code 64) unless a Kryptex pool is given as stratum+ssl:// (seen on a rented 4090, 2026-12-21)."""
+    m = re.match(r"^(?:stratum\+tcp://)?([\w.-]+\.kryptex\.network):\d+$", pool)
+    return f"stratum+ssl://{m.group(1)}:{KRYPTEX_TLS_PORT}" if miner == "krig-miner" and m else pool
+
+
 def command(miner: str, pool: str, wallet: str, worker: str) -> list[str]:
     """CLI as documented in each miner's README (pinned versions in the Dockerfile)."""
     if miner == "bpm":
@@ -54,8 +66,8 @@ def command(miner: str, pool: str, wallet: str, worker: str) -> list[str]:
     if miner == "tominer":
         return [str(BIN / "tominer"), "-o", pool, "-u", f"{wallet}.{worker}", "-a", f"127.0.0.1:{API_PORT['tominer']}"]
     if miner == "krig-miner":
-        return [str(BIN / "krig-miner"), "--url", pool, "--user", f"{wallet}/{worker}",
-                "--api-port", str(API_PORT["krig-miner"])]
+        return [str(BIN / "krig-miner"), "--url", pool_for(miner, pool), "--user", f"{wallet}/{worker}",
+                "--api-port", str(API_PORT["krig-miner"]), "--no-tui"]
     raise ValueError(miner)
 
 
@@ -102,7 +114,67 @@ def raise_power(info: dict) -> list[str]:
 
 
 def status(**kw) -> None:
-    print("PO_STATUS " + json.dumps({"ts": time.time(), **kw}), flush=True)
+    line = json.dumps({"ts": time.time(), **kw})
+    wallet = os.environ.get("WALLET")
+    print("PO_STATUS " + (line.replace(wallet, "<wallet>") if wallet else line), flush=True)
+
+
+def gpu_now() -> dict:
+    """Clocks, power, load and temperature of the first GPU: shows a throttled or shared card at once."""
+    q = "clocks.sm,clocks.mem,power.draw,utilization.gpu,temperature.gpu"
+    try:
+        v = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=15).stdout.strip().splitlines()[0].split(",")
+        return dict(zip(("sm_mhz", "mem_mhz", "watts", "load", "temp"), (x.strip() for x in v)))
+    except Exception:
+        return {}
+
+
+def started_at() -> float:
+    """First start of this rental; survives container restarts."""
+    try:
+        return float(START_FILE.read_text())
+    except (OSError, ValueError):
+        t = time.time()
+        try:
+            START_FILE.parent.mkdir(parents=True, exist_ok=True)
+            START_FILE.write_text(str(t))
+        except OSError:
+            pass
+        return t
+
+
+def self_destroy() -> bool:
+    """Ask Vast to destroy this instance with the container's own key. False when that is impossible here."""
+    iid, key = os.environ.get("CONTAINER_ID"), os.environ.get("CONTAINER_API_KEY")
+    if not iid or not key:
+        status(phase="self_destroy", ok=False, error="no CONTAINER_ID or CONTAINER_API_KEY")
+        return False
+    try:
+        r = urllib.request.Request(VAST_API.format(int(iid)), method="DELETE", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(r, timeout=20) as resp:
+            ok = bool(json.loads(resp.read()).get("success"))
+        status(phase="self_destroy", ok=ok)
+        return ok
+    except Exception as e:  # never print the request: it carries the key
+        status(phase="self_destroy", ok=False, error=type(e).__name__, http=getattr(e, "code", None))
+        return False
+
+
+_CURRENT: dict = {"p": None}
+_OVER = threading.Event()
+
+
+def deadline(max_min: float) -> None:
+    """Thread: at the deadline stop the miner, then retry the destroy every minute until the machine is gone."""
+    time.sleep(max(0.0, started_at() + max_min * 60 - time.time()))
+    _OVER.set()
+    status(phase="deadline", max_run_min=max_min)
+    p = _CURRENT["p"]
+    if p is not None and p.poll() is None:
+        p.terminate()
+    while not self_destroy():
+        time.sleep(60)
 
 
 def miner_rate(miner: str, log: list[str]) -> float | None:
@@ -120,6 +192,7 @@ def miner_rate(miner: str, log: list[str]) -> float | None:
 def run_for(miner: str, pool: str, wallet: str, worker: str, seconds: float | None) -> float | None:
     """Run one miner; return its last reported TH/s. seconds=None runs until it exits."""
     p = subprocess.Popen(command(miner, pool, wallet, worker), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+    _CURRENT["p"] = p
     log: deque[str] = deque(maxlen=200)
 
     def read() -> None:                      # in a thread: readline() blocks for as long as the miner stays silent
@@ -127,11 +200,12 @@ def run_for(miner: str, pool: str, wallet: str, worker: str, seconds: float | No
             log.append(line.rstrip())
     threading.Thread(target=read, daemon=True).start()
     t0 = time.time(); last = t0; rate = None
-    while p.poll() is None and (seconds is None or time.time() - t0 < seconds):
+    while p.poll() is None and not _OVER.is_set() and (seconds is None or time.time() - t0 < seconds):
         time.sleep(1)
         if time.time() - last >= 60:
             rate = miner_rate(miner, list(log)) or rate
-            status(phase="bench" if seconds else "mine", miner=miner, worker=worker, th_s_reported=rate, up_s=int(time.time() - t0))
+            status(phase="bench" if seconds else "mine", miner=miner, worker=worker, th_s_reported=rate, up_s=int(time.time() - t0),
+                   gpu=gpu_now(), log=[x[:220] for x in list(log)[-6:]])
             last = time.time()
     rate = miner_rate(miner, list(log)) or rate
     if p.poll() is not None:                 # the miner exited by itself: keep the reason (krig crashed silently once)
@@ -149,6 +223,9 @@ def run_for(miner: str, pool: str, wallet: str, worker: str, seconds: float | No
 def main() -> int:
     pool, wallet, worker = os.environ["POOL_URL"], os.environ["WALLET"], os.environ.get("WORKER", "po")
     bench_s = float(os.environ.get("BENCH_MIN", "10")) * 60
+    max_min = float(os.environ.get("MAX_RUN_MIN") or 0)
+    if max_min > 0:
+        threading.Thread(target=deadline, args=(max_min,), daemon=True).start()
     info = gpu_info()
     a = arch(info["gpus"][0]["compute_cap"]) if info["gpus"] else "other"
     status(phase="detect", arch=a, **info)
@@ -159,16 +236,20 @@ def main() -> int:
     results = {}
     if len(cands) > 1:
         for m in cands:
+            if _OVER.is_set():
+                break
             results[m] = run_for(m, pool, wallet, f"{worker}_{m.replace('-', '')}", bench_s)
             status(phase="bench_done", miner=m, th_s_reported=results[m])
     winner = WINNER_FILE.read_text().strip() if WINNER_FILE.exists() else None
     if winner not in cands:
         winner = max(results, key=lambda m: results[m] or 0) if results else cands[0]
     status(phase="winner", miner=winner, reported=results)
-    while True:  # mine; restart on exit (kill rule 1 is enforced by the controller from pool-side shares)
+    while not _OVER.is_set():  # mine; restart on exit (kill rule 1 is enforced by the controller from pool-side shares)
         run_for(winner, pool, wallet, f"{worker}_{winner.replace('-', '')}", None)
         status(phase="restart", miner=winner)
         time.sleep(5)
+    while True:                              # past the deadline: the other thread is destroying this machine
+        time.sleep(60)
 
 
 if __name__ == "__main__":
