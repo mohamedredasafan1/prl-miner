@@ -134,6 +134,9 @@ def run_for(miner: str, pool: str, wallet: str, worker: str, seconds: float | No
             status(phase="bench" if seconds else "mine", miner=miner, worker=worker, th_s_reported=rate, up_s=int(time.time() - t0))
             last = time.time()
     rate = miner_rate(miner, list(log)) or rate
+    if p.poll() is not None:                 # the miner exited by itself: keep the reason (krig crashed silently once)
+        time.sleep(1)                        # let the reader thread drain the last lines
+        status(phase="exited", miner=miner, code=p.returncode, up_s=int(time.time() - t0), tail=list(log)[-25:])
     if p.poll() is None:
         p.terminate()
         try:
